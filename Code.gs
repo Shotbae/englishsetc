@@ -8,6 +8,8 @@
  */
 const CONFIG = {
   WORK_SHEET: '2학년 2학기 영어II 세특 작업', FIRST_STUDENT_ROW: 3,
+  SCORE_SHEET: '2학년 2학기 영어II 수행점수 전체(함수버전)',
+  ROSTER_SHEET: '이상 명단 확인', FORMULA_BACKUP_SHEET: '수식정보 백업',
   COL_SPEAKING: 'I', COL_ATTITUDE: 'L',
   COL_WRITING: 'O', COL_WORDS: 'P',
   COL_TARGET: 'Q', COL_GRAMMAR: 'R', COL_SENTENCE: 'S',
@@ -330,11 +332,12 @@ function rosterBlockers_(sheet, maxRow) {
     const key = rosterKey_(values);
     if (key) counts.set(key, (counts.get(key) || 0) + 1);
   });
-  const report = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('명단 확인');
-  if (report && report.getLastRow() >= 10) {
+  const report = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROSTER_SHEET);
+  if (!report) throw new Error(CONFIG.ROSTER_SHEET + ' 탭을 찾을 수 없어 생성을 중단합니다.');
+  if (report.getLastRow() >= 10) {
     const entries = report.getRange(10, 1, report.getLastRow() - 9, 6).getValues();
     if (entries.some(function(entry) { return /^#(?:REF!|N\/A|VALUE!|ERROR!|NAME\?|NUM!|DIV\/0!)/.test(String(entry[0])); })) {
-      throw new Error('명단 확인 탭의 상세 목록 수식 오류를 먼저 해결하세요.');
+      throw new Error(CONFIG.ROSTER_SHEET + ' 탭의 상세 목록 수식 오류를 먼저 해결하세요.');
     }
     entries.forEach(function(entry) {
       const type = String(entry[0]).replace(/\s+/g, ''), origin = String(entry[1]).replace(/\s+/g, ''), row = Number(entry[2]);
@@ -353,6 +356,51 @@ function rosterBlockers_(sheet, maxRow) {
     } else if (counts.get(key) > 1 || badKeys.has(key)) blocked.add(first + i);
   });
   return {blocked: blocked, blankIdentity: blankIdentity};
+}
+// 복원 전용 함수. 생성 메뉴에서는 호출하지 않으며 기존 값·수식은 갱신하지 않는다.
+function levelAutoFormula_(row) {
+  const source = "'" + CONFIG.SCORE_SHEET.replace(/'/g, "''") + "'";
+  const identity = ['A', 'B', 'C', 'D'].map(function(col) {
+    return source + '!$' + col + '$3:$' + col + ',$' + col + row;
+  }).join(',');
+  return '=IF(COUNTA($A' + row + ':$D' + row + ')<4,"",IF(AND(COUNTIFS('
+    + identity + ')=1,COUNTIFS(' + identity + ',' + source
+    + '!$U$3:$U,"미응시")=1),"미제출",""))';
+}
+function restoreMissingLevelFormulas() {
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(1000)) throw new Error('다른 작업이 진행 중입니다. 완료 후 복원하세요.');
+  try {
+    const book = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = book.getSheetByName(CONFIG.WORK_SHEET);
+    const backup = book.getSheetByName(CONFIG.FORMULA_BACKUP_SHEET);
+    if (!sheet || !backup || !book.getSheetByName(CONFIG.SCORE_SHEET)) {
+      throw new Error('세특 작업·함수버전·수식정보 백업 탭을 확인하세요.');
+    }
+    const entries = backup.getRange(2, 1, Math.max(1, backup.getLastRow() - 1), 6).getValues()
+      .filter(function(entry) { return entry[0] === CONFIG.WORK_SHEET && entry[1] === 'T3'; });
+    if (entries.length !== 1 || entries[0][2] !== '반복 수식'
+      || entries[0][3] !== levelAutoFormula_(3)) {
+      throw new Error('백업의 세특 작업 T3 기준 수식이 없거나 변경되었습니다. 복원하지 않았습니다.');
+    }
+    const first = CONFIG.FIRST_STUDENT_ROW, count = sheet.getMaxRows() - first + 1;
+    const identities = sheet.getRange(first, 1, count, 4).getValues();
+    const column = colToNum(CONFIG.COL_LEVEL), area = sheet.getRange(first, column, count, 1);
+    const values = area.getValues(), formulas = area.getFormulas();
+    let restored = 0;
+    identities.forEach(function(identity, index) {
+      if (!identity.every(function(value) { return String(value).trim() !== ''; })
+        || formulas[index][0] || values[index][0] !== '') return;
+      const cell = sheet.getRange(first + index, column);
+      // 후보를 찾은 뒤 새로 입력된 값도 확인한다. 0·공백·메모도 수동 입력으로 보존한다.
+      if (cell.getFormula() || cell.getValue() !== '' || cell.getNote()) return;
+      cell.setFormula(levelAutoFormula_(first + index));
+      restored++;
+    });
+    SpreadsheetApp.flush();
+    SpreadsheetApp.getUi().alert('T열 빈칸 수식 ' + restored + '건 복원. 기존 수동 입력값과 수식은 보존했습니다.');
+    return restored;
+  } finally { lock.releaseLock(); }
 }
 function compactSpeaking_(speaking, krByte) {
   const speech = {

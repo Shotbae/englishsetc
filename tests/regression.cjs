@@ -76,6 +76,12 @@ function env(options = {}) {
         getValues: () => Array.from({length: height}, (_, r) =>
           Array.from({length: width}, (_, c) => get(row + r, col + c).value)),
         getValue: () => get(row, col).value, getFormula: () => get(row, col).formula,
+        getFormulas: () => Array.from({length: height}, (_, r) =>
+          Array.from({length: width}, (_, c) => get(row + r, col + c).formula || '')),
+        setFormula(formula) {
+          writes.push({row, col, height: 1, width: 1, formula});
+          set(row, col, '', formula);
+        },
         getNote: () => get(row, col).note, setNote: value => note(row, col, value), clearNote: () => note(row, col, ''),
         clearContent: () => set(row, col, ''), setValue: value => set(row, col, value),
         getRichTextValue: () => get(row, col).rich || null,
@@ -108,9 +114,14 @@ function env(options = {}) {
       newColor: () => ({setThemeColor(theme) {return {build: () => 'theme:' + theme};}}),
       getActiveSpreadsheet: () => ({toast: () => {}, getSheetById: id => id === 9 ? sheet : null,
         getActiveSheet: () => sheet, getActiveRangeList: () => ({getRanges: () => selected}),
-        getSheetByName: name => name === '명단 확인' && options.roster ? {
-          getLastRow: () => 9 + options.roster.length, getRange: () => ({getValues: () => options.roster})
-        } : name === '세특 재작성 기록' && history.length ? historySheet : null,
+        getSheetByName: name => name === '이상 명단 확인' && !options.missingRoster ? {
+          getLastRow: () => 9 + (options.roster || []).length,
+          getRange: () => ({getValues: () => options.roster || []})
+        } : name === workTab || name === '2학년 2학기 영어II 수행점수 전체(함수버전)' ? sheet
+          : name === '수식정보 백업' && options.backupRows ? {
+            getLastRow: () => options.backupRows.length + 1,
+            getRange: () => ({getValues: () => options.backupRows})
+          } : name === '세특 재작성 기록' && history.length ? historySheet : null,
         insertSheet: () => historySheet, setActiveSheet: () => {}})},
     HtmlService: {createHtmlOutput(value) {
       html = value; return {setWidth() {return this;}, setHeight() {return this;}};
@@ -689,7 +700,7 @@ test('머리글·다른 탭·다른 탭의 재개 요청은 쓰기와 API 호출
   assert.equal(h.get(2, 21).value, '이전 세특');
   assert.equal(h.get(3, 21).value, goodText);
 });
-test('명단 한쪽·원본 중복·학생 번호 누락을 건너뛰고 점수 빈칸만 있는 정상 행은 처리', () => {
+test('실제 이상 명단 확인 탭의 한쪽 누락·번호 중복을 건너뛰고 점수 빈칸만 있는 정상 행은 처리', () => {
   const entries = [['세특 작업에만 있음', '세특 작업', 3, 2, 1, 1],
     ['번호 중복', '함수버전', 10, 2, 1, 2], ['번호 누락', '세특 작업', 5, 2, 1, '']];
   const e = env({roster: entries});
@@ -703,6 +714,67 @@ test('명단 한쪽·원본 중복·학생 번호 누락을 건너뛰고 점수 
   entries.shift();
   e.c.processRows([3]);
   assert.equal(e.get(3, 21).value, goodText);
+});
+
+test('이상 명단 확인 탭 누락·수식 오류 시 생성과 기존 결과 변경을 차단', () => {
+  for (const options of [{missingRoster: true}, {roster: [['#REF!']]}]) {
+    const e = env(options); e.student(3);
+    assert.throws(() => e.c.processRows([3]), /이상 명단 확인/);
+    assert.equal(e.requests.length, 0);
+    assert.equal(e.writes.length, 0);
+    assert.equal(e.get(3, 21).value, '이전 세특');
+    assert.equal(e.released(), 1);
+  }
+});
+
+// 실제 백업 T3의 기준 수식. 점수·기입 정책을 바꾸지 않고 행 참조만 이동해야 한다.
+const levelTemplate = '=IF(COUNTA($A3:$D3)<4,"",IF(AND(COUNTIFS(\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$A$3:$A,$A3,\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$B$3:$B,$B3,\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$C$3:$C,$C3,\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$D$3:$D,$D3)=1,COUNTIFS(\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$A$3:$A,$A3,\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$B$3:$B,$B3,\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$C$3:$C,$C3,\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$D$3:$D,$D3,\'2학년 2학기 영어II 수행점수 전체(함수버전)\'!$U$3:$U,"미응시")=1),"미제출",""))';
+const levelBackup = () => [[workTab, 'T3', '반복 수식', levelTemplate, 'T3:T988', '']];
+
+test('T 복원은 신규 수동 값·기존 수식·메모를 보존하고 학생이 있는 빈 셀에만 적용', () => {
+  const e = env({backupRows: levelBackup()});
+  assert.equal(e.c.levelAutoFormula_(3), levelTemplate);
+  for (const [row, value] of [[3, '참가함'], [10, '미제출'], [20, '부정행위'],
+    [45, 0], [151, false], [192, ' '], [299, '추후 신규 수동 입력']]) {
+    e.student(row, {T: value});
+  }
+  e.student(4); e.student(5); e.student(6);
+  e.set(5, 20, '', '=IF(TRUE,"","")');
+  e.note(6, 20, '교사가 비워 둔 칸');
+  e.student(7, {D: ''});
+  const before = new Map([...e.grid].map(([key, value]) => [key, {...value}]));
+  assert.equal(e.c.restoreMissingLevelFormulas(), 1);
+  assert.equal(e.get(4, 20).formula, levelTemplate.replace(/\$([A-D])3\b/g, (_, col) => '$' + col + '4'));
+  for (const [key, value] of before) if (key !== '4:20') assert.deepEqual(e.grid.get(key), value, key);
+  assert.equal(e.writes.length, 1);
+  assert.equal(e.writes[0].col, 20);
+  assert.equal(e.requests.length, 0);
+  assert.equal(e.released(), 1);
+});
+
+test('T 복원 직전 추가한 수동 값도 덮어쓰지 않음', () => {
+  const e = env({backupRows: levelBackup()}); e.student(3);
+  const getRange = e.sheet.getRange;
+  e.sheet.getRange = function(row, col, ...rest) {
+    if (row === 3 && col === 20 && !rest.length) e.set(3, 20, '참가함');
+    return getRange(row, col, ...rest);
+  };
+  assert.equal(e.c.restoreMissingLevelFormulas(), 0);
+  assert.equal(e.get(3, 20).value, '참가함');
+  assert.equal(e.writes.length, 0);
+  assert.equal(e.requests.length, 0);
+});
+
+test('백업 누락·중복·변경 시 T 복원을 중단하고 입력과 결과 보존', () => {
+  for (const entries of [[], [...levelBackup(), ...levelBackup()],
+    [[workTab, 'T3', '반복 수식', '=1', 'T3:T988', '']]]) {
+    const e = env({backupRows: entries}); e.student(3);
+    assert.throws(() => e.c.restoreMissingLevelFormulas(), /기준 수식/);
+    assert.equal(e.writes.length, 0);
+    assert.equal(e.get(3, 21).value, '이전 세특');
+    assert.equal(e.requests.length, 0);
+    assert.equal(e.released(), 1);
+  }
 });
 
 const speaking = '말하기 수행평가에서 우수한 발음의 정확성과 유창성을 보임.';
